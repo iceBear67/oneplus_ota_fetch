@@ -3,11 +3,18 @@
 
 import argparse
 import base64
+import bz2
 import hashlib
+import io
 import json
+import lzma
 import os
+import shutil
+import struct
 import subprocess
+import tempfile
 import time
+import zipfile
 
 import requests
 from cryptography import x509
@@ -115,7 +122,7 @@ def build_headers(profile, args, device_id):
         "infVersion": "1",
         "otaVersion": args.ota_version or short_ota_version(profile["ro.build.version.ota"]),
         "model": profile["ro.product.name"],
-        "mode": "manual",
+        "mode": getattr(args, "mode", "manual"),
         "nvCarrier": profile["ro.build.oplus_nv_id"],
         "pipelineKey": profile["ro.oplus.pipeline_key"],
         "operator": operator,
@@ -333,6 +340,236 @@ def download_file(session, url, headers, size, md5_expected, dest):
     return dest
 
 
+class RemoteFile(io.RawIOBase):
+    def __init__(self, session, url, headers, size, base=0, chunk_size=2 * 1024 * 1024):
+        self.session = session
+        self.url = url
+        self.headers = headers
+        self.size = size
+        self.base = base
+        self.chunk_size = chunk_size
+        self.pos = 0
+        self.buf = b""
+        self.buf_pos = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        if whence == io.SEEK_SET:
+            new_pos = offset
+        elif whence == io.SEEK_CUR:
+            new_pos = self.pos + offset
+        elif whence == io.SEEK_END:
+            new_pos = self.size + offset
+        else:
+            raise ValueError("invalid whence")
+        if new_pos < 0:
+            raise ValueError("negative seek position")
+        self.pos = new_pos
+        return self.pos
+
+    def read(self, n=-1):
+        if n == 0 or self.pos >= self.size:
+            return b""
+        if n is None or n < 0:
+            n = self.size - self.pos
+        if not (self.buf_pos <= self.pos < self.buf_pos + len(self.buf)):
+            fetch = min(self.size - self.pos, max(self.chunk_size, min(n, self.chunk_size * 8)))
+            start = self.base + self.pos
+            end = start + fetch - 1
+            h = dict(self.headers)
+            h["Range"] = "bytes=%d-%d" % (start, end)
+            resp = self.session.get(self.url, headers=h, timeout=120)
+            if resp.status_code != 206 and not (resp.status_code == 200 and start == 0):
+                body = resp.raw.read(512, decode_content=True)
+                resp.close()
+                raise RuntimeError("expected 206, got %d: %r" % (resp.status_code, body))
+            self.buf = resp.content
+            self.buf_pos = self.pos
+        offset = self.pos - self.buf_pos
+        out = self.buf[offset:offset + n]
+        self.pos += len(out)
+        return out
+
+
+class RemoteZip:
+    def __init__(self, session, url, headers, size):
+        self.session = session
+        self.url = url
+        self.headers = headers
+        self.size = size
+        self.file = RemoteFile(session, url, headers, size)
+        self.zip = zipfile.ZipFile(self.file)
+
+    def open_entry(self, name):
+        info = self.zip.getinfo(name)
+        header = RemoteFile(self.session, self.url, self.headers, 30, base=info.header_offset)
+        raw = header.read(30)
+        if len(raw) != 30 or raw[:4] != b"PK\x03\x04":
+            raise RuntimeError("bad zip local header for " + name)
+        fnlen, elen = struct.unpack_from("<HH", raw, 26)
+        data_offset = info.header_offset + 30 + fnlen + elen
+        return RemoteFile(self.session, self.url, self.headers, info.file_size, base=data_offset)
+
+
+def parse_pb_fields(data):
+    fields = []
+    pos = 0
+    while pos < len(data):
+        key, pos = read_varint(data, pos)
+        field = key >> 3
+        wire = key & 7
+        if wire == 0:
+            value, pos = read_varint(data, pos)
+        elif wire == 1:
+            value = data[pos:pos + 8]
+            pos += 8
+        elif wire == 2:
+            length, pos = read_varint(data, pos)
+            value = data[pos:pos + length]
+            pos += length
+        elif wire == 5:
+            value = data[pos:pos + 4]
+            pos += 4
+        else:
+            raise RuntimeError("unsupported protobuf wire type %d" % wire)
+        fields.append((field, wire, value))
+    return fields
+
+
+def read_varint(data, pos):
+    value = 0
+    shift = 0
+    while True:
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7f) << shift
+        if not byte & 0x80:
+            return value, pos
+        shift += 7
+
+
+def read_exact(stream, length):
+    out = bytearray()
+    while len(out) < length:
+        chunk = stream.read(length - len(out))
+        if not chunk:
+            raise RuntimeError("unexpected end of payload")
+        out.extend(chunk)
+    return bytes(out)
+
+
+def parse_payload_manifest(manifest):
+    partitions = {}
+    for field, wire, value in parse_pb_fields(manifest):
+        if field != 13 or wire != 2:
+            continue
+        name = None
+        size = None
+        digest = None
+        ops = []
+        for pfield, pwire, pvalue in parse_pb_fields(value):
+            if pfield == 1 and pwire == 2:
+                name = pvalue.decode()
+            elif pfield == 7 and pwire == 2:
+                for nfield, nwire, nvalue in parse_pb_fields(pvalue):
+                    if nfield == 1 and nwire == 0:
+                        size = nvalue
+                    elif nfield == 2 and nwire == 2:
+                        digest = nvalue
+            elif pfield == 8 and pwire == 2:
+                op = {"type": 0, "data_offset": 0, "data_length": 0, "extents": [], "digest": None}
+                for ofield, owire, ovalue in parse_pb_fields(pvalue):
+                    if ofield == 1 and owire == 0:
+                        op["type"] = ovalue
+                    elif ofield == 2 and owire == 0:
+                        op["data_offset"] = ovalue
+                    elif ofield == 3 and owire == 0:
+                        op["data_length"] = ovalue
+                    elif ofield == 6 and owire == 2:
+                        start_block = 0
+                        num_blocks = 0
+                        for efield, ewire, evalue in parse_pb_fields(ovalue):
+                            if efield == 1 and ewire == 0:
+                                start_block = evalue
+                            elif efield == 2 and ewire == 0:
+                                num_blocks = evalue
+                        op["extents"].append((start_block, num_blocks))
+                    elif ofield == 8 and owire == 2:
+                        op["digest"] = ovalue
+                ops.append(op)
+        if name:
+            partitions[name] = {"name": name, "size": size, "digest": digest, "ops": ops}
+    return partitions
+
+
+def extract_partition(remote_zip, part_name, dest):
+    stream = remote_zip.open_entry("payload.bin")
+    header = read_exact(stream, 24)
+    if header[:4] != b"CrAU":
+        raise RuntimeError("payload.bin does not start with CrAU")
+    version, manifest_size, sig_size = struct.unpack_from(">QQI", header, 4)
+    manifest = read_exact(stream, manifest_size)
+    if sig_size:
+        read_exact(stream, sig_size)
+    data_base = 24 + manifest_size + sig_size
+    partitions = parse_payload_manifest(manifest)
+    if part_name not in partitions:
+        raise RuntimeError("partition not found in payload: " + part_name)
+    part = partitions[part_name]
+    size = part["size"]
+    print("partition %s size=%d ops=%d" % (part_name, size, len(part["ops"])))
+    with open(dest, "wb") as fh:
+        fh.truncate(size)
+        for index, op in enumerate(part["ops"]):
+            op_type = op["type"]
+            if op_type in (6, 7):
+                for start_block, num_blocks in op["extents"]:
+                    fh.seek(start_block * 4096)
+                    fh.write(b"\0" * (num_blocks * 4096))
+                continue
+            data_length = op["data_length"]
+            if data_length == 0:
+                continue
+            stream.seek(data_base + op["data_offset"])
+            compressed = read_exact(stream, data_length)
+            if op["digest"]:
+                actual = hashlib.sha256(compressed).digest()
+                if actual != op["digest"]:
+                    raise RuntimeError("operation digest mismatch at op %d" % index)
+            if op_type == 0:
+                raw = compressed
+            elif op_type == 1:
+                raw = bz2.decompress(compressed)
+            elif op_type == 8:
+                raw = lzma.decompress(compressed)
+            else:
+                raise RuntimeError("unsupported install operation type %d in %s" % (op_type, part_name))
+            pos = 0
+            for start_block, num_blocks in op["extents"]:
+                block_len = num_blocks * 4096
+                fh.seek(start_block * 4096)
+                fh.write(raw[pos:pos + block_len])
+                pos += block_len
+            if index % 10 == 0:
+                print("  op %d/%d type=%d raw=%d" % (index + 1, len(part["ops"]), op_type, len(raw)))
+    if part["digest"]:
+        digest = hashlib.sha256()
+        with open(dest, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.digest() != part["digest"]:
+            raise RuntimeError("partition digest mismatch for " + part_name)
+    print("extracted %s -> %s" % (part_name, dest))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Fetch the latest ROM package from the ColorOS OTA server")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
@@ -344,6 +581,10 @@ def main():
     parser.add_argument("--list", action="store_true", help="list update components and exit")
     parser.add_argument("--probe", action="store_true", help="download the first 1 MiB only")
     parser.add_argument("--output", help="output file path")
+    parser.add_argument("--mode", choices=["manual", "taste", "auto", "push", "client_auto", "server_auto"], default="manual",
+                        help="request mode header; taste returns the latest trial version")
+    parser.add_argument("--extract-partition", help="stream a payload partition (e.g. boot) to a file")
+    parser.add_argument("--extract-kernel", action="store_true", help="unpack boot.img and extract the kernel image")
     args = parser.parse_args()
 
     profile = device_profile(args)
@@ -377,6 +618,18 @@ def main():
     dheaders = download_headers(profile, args.device_id)
     if args.probe:
         probe_download(session, url, dheaders, size)
+        return
+    if args.extract_partition or args.extract_kernel:
+        remote_zip = RemoteZip(session, url, dheaders, size)
+        if args.extract_partition:
+            dest = args.output or (args.extract_partition + ".img")
+            extract_partition(remote_zip, args.extract_partition, dest)
+            return
+        out_dir = args.output or "kernel_out"
+        os.makedirs(out_dir, exist_ok=True)
+        boot_path = os.path.join(out_dir, "boot.img")
+        extract_partition(remote_zip, "boot", boot_path)
+        subprocess.run(["unpack_bootimg", "--boot_img", boot_path, "--out", out_dir], check=True)
         return
     dest = args.output or "%s_%s.zip" % (component.get("componentName"), component.get("componentVersion"))
     download_file(session, url, dheaders, size, md5_expected, dest)
